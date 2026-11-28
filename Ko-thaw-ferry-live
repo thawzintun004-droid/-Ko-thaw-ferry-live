@@ -1,0 +1,324 @@
+const base = "https://ko-thaw-ferry-live-bot.tunthawzin230.workers.dev";
+const ADMIN_USERNAME = "your_username"; // '@' မပါဘဲ ခင်ဗျား username ထည့်ပါ
+const ok = () => new Response("OK");
+
+async function telegram(env, method, data) {
+  const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(data)
+  });
+  const j = await r.json();
+  if (!j.ok) throw Error("Telegram request failed");
+  return j.result;
+}
+
+const send = (env, chat_id, text) =>
+  telegram(env, "sendMessage", { chat_id, text, parse_mode: "HTML" });
+
+async function removeEarlierNotices(env, chat, tripMessage) {
+  try {
+    const { results } = await env.DB.prepare(
+      "SELECT notice FROM stop_notices WHERE chat=? AND trip=? ORDER BY notice DESC LIMIT -1 OFFSET 1"
+    ).bind(chat, tripMessage).all();
+    if (!results.length) return;
+    const ids = results.map(row => row.notice);
+    await telegram(env, "deleteMessages", { chat_id: chat, message_ids: ids });
+    await env.DB.batch(
+      ids.map(id =>
+        env.DB.prepare("DELETE FROM stop_notices WHERE chat=? AND trip=? AND notice=?").bind(chat, tripMessage, id)
+      )
+    );
+  } catch (err) {
+    console.error("Failed to remove earlier notices:", err);
+  }
+}
+
+async function init(db) {
+  await db.batch([
+    db.prepare("CREATE TABLE IF NOT EXISTS configuration (id INTEGER PRIMARY KEY, admin TEXT NOT NULL, chat TEXT NOT NULL)"),
+    db.prepare("CREATE TABLE IF NOT EXISTS stops (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, lat REAL, lon REAL, stop_order INTEGER NOT NULL)"),
+    db.prepare("CREATE TABLE IF NOT EXISTS trips (chat TEXT PRIMARY KEY, message INTEGER NOT NULL, started INTEGER NOT NULL, last INTEGER, direction INTEGER NOT NULL DEFAULT 0)"),
+    db.prepare("CREATE TABLE IF NOT EXISTS arrivals (chat TEXT, message INTEGER, n INTEGER, PRIMARY KEY(chat,message,n))"),
+    db.prepare("CREATE TABLE IF NOT EXISTS stop_notices (chat TEXT, trip INTEGER, notice INTEGER, PRIMARY KEY(chat,trip,notice))"),
+    db.prepare("CREATE TABLE IF NOT EXISTS bot_state (chat TEXT PRIMARY KEY, step TEXT NOT NULL, data TEXT)")
+  ]);
+}
+
+function distance(lat, lon, a, b) {
+  const rad = x => x * Math.PI / 180;
+  const h = Math.sin(rad(a - lat) / 2) ** 2 + Math.cos(rad(lat)) * Math.cos(rad(a)) * Math.sin(rad(b - lon) / 2) ** 2;
+  return 12742000 * Math.asin(Math.sqrt(Math.min(1, h)));
+}
+
+async function getStopsOrdered(db) {
+  const { results } = await db.prepare("SELECT * FROM stops ORDER BY stop_order ASC").all();
+  return results;
+}
+
+async function insertStop(db, name, positionType, targetIdentifier) {
+  const currentStops = await getStopsOrdered(db);
+  let newOrder = 0;
+
+  if (positionType === "FIRST" || currentStops.length === 0) {
+    newOrder = currentStops.length > 0 ? currentStops[0].stop_order - 1000 : 1000;
+  } else if (positionType === "LAST") {
+    newOrder = currentStops.length > 0 ? currentStops[currentStops.length - 1].stop_order + 1000 : 1000;
+  } else if (positionType === "BETWEEN") {
+    const parts = targetIdentifier.split(/\s*(?:နှင့်|နဲ့|ကြား|to|-)\s*/i).map(s => s.trim()).filter(Boolean);
+    let idxA = -1, idxB = -1;
+
+    const findIdx = (ident) => {
+      if (!ident) return -1;
+      const num = Number(ident);
+      if (Number.isInteger(num) && num >= 1 && num <= currentStops.length) return num - 1;
+      const byDbId = currentStops.findIndex(s => String(s.id) === ident);
+      if (byDbId !== -1) return byDbId;
+      return currentStops.findIndex(s => s.name.trim() === ident);
+    };
+
+    if (parts.length >= 2) {
+      idxA = findIdx(parts[0]);
+      idxB = findIdx(parts[1]);
+    } else {
+      idxA = findIdx(targetIdentifier);
+    }
+
+    if (idxA !== -1 && idxB !== -1) {
+      const lo = Math.min(idxA, idxB);
+      const hi = Math.max(idxA, idxB);
+      const nextOrder = hi < currentStops.length ? currentStops[hi].stop_order : currentStops[lo].stop_order + 2000;
+      newOrder = Math.round((currentStops[lo].stop_order + nextOrder) / 2);
+    } else if (idxA !== -1) {
+      const currentOrder = currentStops[idxA].stop_order;
+      const nextOrder = currentStops[idxA + 1] ? currentStops[idxA + 1].stop_order : currentOrder + 2000;
+      newOrder = Math.round((currentOrder + nextOrder) / 2);
+    } else {
+      newOrder = currentStops.length > 0 ? currentStops[currentStops.length - 1].stop_order + 1000 : 1000;
+    }
+  }
+
+  await db.prepare("INSERT INTO stops (name, lat, lon, stop_order) VALUES (?, NULL, NULL, ?)").bind(name, newOrder).run();
+  const inserted = await db.prepare("SELECT last_insert_rowid() as id").first();
+  return inserted.id;
+}
+
+function html() {
+  return new Response(`<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1"><h2>Ko Thaw Ferry Live Bot</h2><form method="POST" action="/setup"><label>Webhook secret <input type="password" name="secret" required></label><p><label>Admin User ID (optional for initial connection) <input name="admin" inputmode="numeric"></label></p><p><label>Private ferry Group Chat ID <input name="chat"></label></p><button>Connect Telegram / Save settings</button></form>`, {
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": "default-src 'none'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+    }
+  });
+}
+
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url);
+    if (req.method === "GET" && url.pathname === "/") return html();
+    if (req.method !== "POST") return new Response("Not found", { status: 404 });
+
+    try {
+      if (url.pathname === "/setup") {
+        const f = await req.formData();
+        if (!env.WEBHOOK_SECRET || f.get("secret") !== env.WEBHOOK_SECRET) return new Response("Unauthorized", { status: 403 });
+        await init(env.DB);
+        const admin = String(f.get("admin") || "").trim(), chat = String(f.get("chat") || "").trim();
+        if (admin || chat) {
+          if (!/^\d+$/.test(admin) || !/^-[0-9]+$/.test(chat)) return new Response("Enter both valid IDs", { status: 400 });
+          const member = await telegram(env, "getChatMember", { chat_id: chat, user_id: Number(admin) });
+          if (!["creator", "administrator"].includes(member.status)) return new Response("Admin must be a group administrator", { status: 400 });
+          await env.DB.prepare("INSERT INTO configuration VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET admin=excluded.admin,chat=excluded.chat").bind(admin, chat).run();
+        }
+        await telegram(env, "setWebhook", {
+          url: base + "/webhook",
+          secret_token: env.WEBHOOK_SECRET,
+          allowed_updates: ["message", "edited_message"],
+          max_connections: 1
+        });
+        return new Response("Telegram connected successfully!" + (admin ? " Admin and group saved." : " Send /id@KoThawFerryLiveBot in your ferry group to get both IDs."));
+      }
+
+      if (url.pathname !== "/webhook" || !env.WEBHOOK_SECRET || req.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) {
+        return new Response("Unauthorized", { status: 403 });
+      }
+
+      const update = await req.json();
+      const m = update.message || update.edited_message;
+      if (!m?.from || !m.chat) return ok();
+
+      const chat = String(m.chat.id);
+      const userId = String(m.from.id);
+      const username = (m.from.username || "").toLowerCase();
+      const allowedOwner = Boolean(ADMIN_USERNAME) && username === ADMIN_USERNAME.replace(/^@/, "").toLowerCase();
+      const rawText = (m.text || "").trim();
+      const cmd = rawText.replace(/@KoThawFerryLiveBot(?=\s|$)/i, "");
+
+      if (update.message && ["/id", "/start"].includes(cmd)) {
+        await send(env, m.chat.id, `<b>Ko Thaw Ferry Bot Online</b>\nUser ID: <code>${userId}</code>\nChat ID: <code>${chat}</code>`);
+        return ok();
+      }
+
+      const config = await env.DB.prepare("SELECT admin,chat FROM configuration WHERE id=1").first();
+      if (!config || config.chat !== chat || config.admin !== userId) return ok();
+
+      // မှတ်တိုင်စီမံခန့်ခွဲမှု — သတ်မှတ်ထားသော ADMIN_USERNAME တစ်ခုတည်းသာ အသုံးပြုနိုင်သည်
+      const currentState = await env.DB.prepare("SELECT step, data FROM bot_state WHERE chat=?").bind(chat).first();
+
+      if (update.message && cmd === "/addstop") {
+        if (!allowedOwner) return ok();
+        await env.DB.prepare("INSERT OR REPLACE INTO bot_state (chat, step, data) VALUES (?, 'WAITING_NAME', NULL)").bind(chat).run();
+        await send(env, m.chat.id, "✏️ <b>မှတ်တိုင်အသစ်ထည့်ခြင်း</b>\n\nထပ်တိုးလိုသော မှတ်တိုင်အမည်ကို ရေးထည့်ပေးပါ။");
+        return ok();
+      }
+
+      if (currentState && update.message && m.text) {
+        if (!allowedOwner) return ok();
+
+        if (currentState.step === "WAITING_NAME") {
+          const newStopName = m.text.trim();
+          await env.DB.prepare("UPDATE bot_state SET step='WAITING_POSITION', data=? WHERE chat=?").bind(newStopName, chat).run();
+          const stopsList = await getStopsOrdered(env.DB);
+          const listStr = stopsList.length
+            ? stopsList.map((s, i) => `${i + 1}. ${s.name} (ID: ${s.id})`).join("\n")
+            : "မရှိသေးပါ။";
+          await send(
+            env,
+            m.chat.id,
+            `မှတ်တိုင်အမည် — <b>${newStopName}</b>\n\nဒီမှတ်တိုင်ကို ဘယ်နေရာမှာ ထားချင်ပါသလဲ။\n• <code>အပေါ်ဆုံး</code>\n• <code>အောက်ဆုံး</code>\n• <code>[မှတ်တိုင် A] နှင့် [မှတ်တိုင် B] ကြား</code> (သို့မဟုတ် <code>[မှတ်တိုင်] ၏နောက်တွင်</code>)\n\nလက်ရှိမှတ်တိုင်များ:\n${listStr}`
+          );
+          return ok();
+        }
+
+        if (currentState.step === "WAITING_POSITION") {
+          const input = m.text.trim();
+          const newStopName = currentState.data;
+          let posType = "LAST";
+          let targetIdentifier = "";
+
+          if (input === "အပေါ်ဆုံး") {
+            posType = "FIRST";
+          } else if (input === "အောက်ဆုံး") {
+            posType = "LAST";
+          } else {
+            posType = "BETWEEN";
+            targetIdentifier = input.replace(/၏နောက်တွင်|ကြားမှာ|ကြား/g, "").trim();
+          }
+
+          const newId = await insertStop(env.DB, newStopName, posType, targetIdentifier);
+          await env.DB.prepare("DELETE FROM bot_state WHERE chat=?").bind(chat).run();
+          await send(
+            env,
+            m.chat.id,
+            `✅ <b>${newStopName}</b> ကို ထည့်သွင်းပြီးပါပြီ။ (ID: <code>${newId}</code>)\n\nGPS သတ်မှတ်ရန် — သက်ဆိုင်ရာ နေရာမှာ Location ပို့ပြီး ထို Location message ကို Reply လုပ်ကာ <code>/setstop ${newId}</code> ဟု ပို့ပေးပါ။`
+          );
+          return ok();
+        }
+      }
+
+      if (update.message && cmd.startsWith("/setstop")) {
+        if (!allowedOwner) return ok();
+        const n = Number(cmd.split(/\s+/)[1]);
+        const p = m.reply_to_message;
+        if (!Number.isInteger(n) || !p?.location || p.location.live_period || String(p.from?.id) !== userId) {
+          await send(env, m.chat.id, "မှတ်တိုင်တွင် Send current location ပို့ပြီး အဲဒီစာကို Reply လုပ်၍ <code>/setstop [ID]</code> ပို့ပါ။");
+          return ok();
+        }
+        const stopExists = await env.DB.prepare("SELECT id FROM stops WHERE id=?").bind(n).first();
+        if (!stopExists) {
+          await send(env, m.chat.id, `မှတ်တိုင် ID (${n}) မတွေ့ပါ။`);
+          return ok();
+        }
+        await env.DB.prepare("UPDATE stops SET lat=?, lon=? WHERE id=?").bind(p.location.latitude, p.location.longitude, n).run();
+        await send(env, m.chat.id, `✅ မှတ်တိုင် ID (${n}) GPS သိမ်းပြီးပါပြီ။`);
+        return ok();
+      }
+
+      if (update.message && cmd === "/stops") {
+        const rows = await getStopsOrdered(env.DB);
+        if (!rows.length) {
+          await send(env, m.chat.id, "မှတ်တိုင်စာရင်း မရှိသေးပါ။");
+          return ok();
+        }
+        await send(env, m.chat.id, rows.map((x, i) => `${i + 1}. ${x.name} ${x.lat !== null && x.lon !== null ? "✅" : "⚪"} (ID: ${x.id})`).join("\n"));
+        return ok();
+      }
+
+      if (update.message && cmd === "/stop") {
+        await env.DB.prepare("DELETE FROM trips WHERE chat=?").bind(chat).run();
+        await send(env, m.chat.id, "🛑 Live tracking ရပ်ထားပါပြီ။");
+        return ok();
+      }
+
+      if (!m.location) return ok();
+      let trip = await env.DB.prepare("SELECT * FROM trips WHERE chat=?").bind(chat).first();
+      if (update.message && m.location.live_period) {
+        if (trip?.message !== m.message_id) {
+          await env.DB.prepare(
+            "INSERT INTO trips(chat,message,started,last,direction) VALUES(?,?,?,NULL,0) ON CONFLICT(chat) DO UPDATE SET message=excluded.message,started=excluded.started,last=NULL,direction=0"
+          ).bind(chat, m.message_id, m.date).run();
+          await send(env, m.chat.id, "🚌 <b>Ko Thaw Ferry</b> ခရီးစဉ် စတင်ပါပြီ။");
+          trip = await env.DB.prepare("SELECT * FROM trips WHERE chat=?").bind(chat).first();
+        }
+      }
+
+      if (!trip || trip.message !== m.message_id) return ok();
+      if (!m.location.live_period || Date.now() / 1000 > m.date + m.location.live_period) {
+        await env.DB.prepare("DELETE FROM trips WHERE chat=?").bind(chat).run();
+        return ok();
+      }
+      if (m.location.horizontal_accuracy > 100) return ok();
+
+      const locations = await getStopsOrdered(env.DB);
+      const validLocations = locations.filter(s => s.lat !== null && s.lon !== null);
+      const near = validLocations
+        .map(s => ({ ...s, d: distance(m.location.latitude, m.location.longitude, s.lat, s.lon) }))
+        .filter(s => s.d <= 100)
+        .sort((a, b) => a.d - b.d)[0];
+      if (!near) return ok();
+
+      await env.DB.prepare("CREATE TABLE IF NOT EXISTS stop_notices (chat TEXT, trip INTEGER, notice INTEGER, PRIMARY KEY(chat,trip,notice))").run();
+      const currentStopId = near.id;
+      const claim = await env.DB.prepare("INSERT OR IGNORE INTO arrivals VALUES(?,?,?)").bind(chat, m.message_id, currentStopId).run();
+      if (!claim.meta.changes) {
+        await removeEarlierNotices(env, chat, m.message_id);
+        return ok();
+      }
+
+      const currentIndex = validLocations.findIndex(s => s.id === currentStopId);
+      let direction = 0;
+      if (trip.last === null) {
+        direction = currentIndex < validLocations.length - 1 ? 1 : -1;
+      } else {
+        const lastIndex = validLocations.findIndex(s => s.id === trip.last);
+        if (lastIndex !== -1) {
+          direction = currentIndex > lastIndex ? 1 : (currentIndex < lastIndex ? -1 : trip.direction);
+        }
+      }
+
+      const nextStop = validLocations[currentIndex + direction];
+      const message =
+        `🚌 <b>Ko Thaw Ferry</b>\n📍 ${near.name} အနီးသို့ ရောက်ရှိနေပါပြီ။` +
+        (nextStop ? `\n⏭️ နောက်မှတ်တိုင် — ${nextStop.name}\nစီးနင်းမည့်သူများ အသင့်ပြင်ထားပေးပါခင်ဗျာ။` : "");
+
+      let notice;
+      try {
+        notice = await send(env, m.chat.id, message);
+      } catch (error) {
+        await env.DB.prepare("DELETE FROM arrivals WHERE chat=? AND message=? AND n=?").bind(chat, m.message_id, currentStopId).run();
+        throw error;
+      }
+
+      await env.DB.batch([
+        env.DB.prepare("INSERT INTO stop_notices VALUES(?,?,?)").bind(chat, m.message_id, notice.message_id),
+        env.DB.prepare("UPDATE trips SET last=?, direction=? WHERE chat=? AND message=?").bind(currentStopId, direction, chat, m.message_id)
+      ]);
+      await removeEarlierNotices(env, chat, m.message_id);
+      return ok();
+    } catch (error) {
+      console.error("Worker Error:", error);
+      return new Response("Operation failed. Check Worker configuration and bot permissions.", { status: 502 });
+    }
+  }
+};
