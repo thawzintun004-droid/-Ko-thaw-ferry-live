@@ -58,13 +58,13 @@ async function getStopsOrdered(db) {
 
 async function insertStop(db, name, positionType, targetIdentifier) {
   const currentStops = await getStopsOrdered(db);
-  let newOrder = 0;
+  let newOrder;
 
   if (positionType === "FIRST" || currentStops.length === 0) {
     newOrder = currentStops.length > 0 ? currentStops[0].stop_order - 1000 : 1000;
   } else if (positionType === "LAST") {
     newOrder = currentStops.length > 0 ? currentStops[currentStops.length - 1].stop_order + 1000 : 1000;
-  } else if (positionType === "BETWEEN") {
+  } else {
     const parts = targetIdentifier.split(/\s*(?:နှင့်|နဲ့|ကြား|to|-)\s*/i).map(s => s.trim()).filter(Boolean);
     let idxA = -1, idxB = -1;
 
@@ -161,9 +161,12 @@ export default {
       }
 
       const config = await env.DB.prepare("SELECT admin,chat FROM configuration WHERE id=1").first();
-      if (!config || config.chat !== chat || config.admin !== userId) return ok();
+      if (!config || config.chat !== chat) return ok();
 
-      // မှတ်တိုင်စီမံခန့်ခွဲမှု — သတ်မှတ်ထားသော ADMIN_USERNAME တစ်ခုတည်းသာ အသုံးပြုနိုင်သည်
+      const member = await telegram(env, "getChatMember", { chat_id: chat, user_id: Number(userId) });
+      const isGroupAdmin = ["creator", "administrator"].includes(member.status);
+
+      // Owner Username တစ်ခုတည်းသာ မှတ်တိုင်ထပ်တိုးခြင်းနှင့် နေရာသတ်မှတ်ခြင်းကို လုပ်ဆောင်နိုင်သည်
       const currentState = await env.DB.prepare("SELECT step, data FROM bot_state WHERE chat=?").bind(chat).first();
 
       if (update.message && cmd === "/addstop") {
@@ -246,12 +249,15 @@ export default {
       }
 
       if (update.message && cmd === "/stop") {
+        if (!isGroupAdmin) return ok();
         await env.DB.prepare("DELETE FROM trips WHERE chat=?").bind(chat).run();
         await send(env, m.chat.id, "🛑 Live tracking ရပ်ထားပါပြီ။");
         return ok();
       }
 
-      if (!m.location) return ok();
+      // Group Admin အားလုံး Live Location မျှဝေပြီး ခရီးစဉ် စတင်/ခြေရာခံနိုင်သည်
+      if (!m.location || !isGroupAdmin) return ok();
+
       let trip = await env.DB.prepare("SELECT * FROM trips WHERE chat=?").bind(chat).first();
       if (update.message && m.location.live_period) {
         if (trip?.message !== m.message_id) {
